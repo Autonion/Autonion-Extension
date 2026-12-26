@@ -2,7 +2,10 @@
 // Autonion — Background Service Worker (Central Orchestrator)
 // ============================================================
 
-importScripts('utils/schema.js');
+importScripts('utils/schema.js', 'utils/agent-execution.js', 'utils/flow-browser.js');
+const agentExecutor = AgentExecution.create({chrome, send: sendToDesktop, log: addLog});
+const flowBrowser = FlowBrowser.create({ chrome, send: sendToDesktop });
+const pendingAgentChats = new Map();
 
 // ── State ────────────────────────────────────────────────────
 let ws = null;
@@ -245,7 +248,7 @@ async function connectWebSocket() {
     try {
         ws = new WebSocket(url);
 
-        ws.onopen = () => {
+        ws.onopen = async () => {
             wsConnected = true;
             reconnectAttempts = 0;
             console.log('[Autonion] Connected to Desktop Agent');
@@ -254,6 +257,13 @@ async function connectWebSocket() {
             startPingLoop();
             // Keep service worker alive while connected (MV3 workaround)
             chrome.alarms.create('keepalive', { periodInMinutes: 0.4 });
+            const stored = await chrome.storage.local.get('flowBrowserId');
+            const browserId = stored.flowBrowserId || crypto.randomUUID();
+            if (!stored.flowBrowserId) await chrome.storage.local.set({ flowBrowserId: browserId });
+            sendToDesktop({ type: 'extension_hello', source: 'extension', browserId,
+                browserName: /Edg\//.test(navigator.userAgent) ? 'Edge' : 'Chrome / Chromium',
+                extensionVersion: chrome.runtime.getManifest().version,
+                flowBrowserProtocolVersion: 1 });
         };
 
         ws.onmessage = (event) => {
@@ -266,6 +276,7 @@ async function connectWebSocket() {
         };
 
         ws.onclose = () => {
+            flowBrowser.cancelAll();
             wsConnected = false;
             ws = null;
             stopPingLoop();
@@ -496,6 +507,9 @@ function handleDesktopMessage(data) {
     console.log(`[Autonion] Desktop message: ${type}`);
 
     switch (type) {
+        case 'flow_browser_request':
+            flowBrowser.handle(data);
+            break;
         case 'connection_ack':
             addLog(`Agent acknowledged: ${data.agent || 'unknown'}`);
             break;
@@ -528,6 +542,21 @@ function handleDesktopMessage(data) {
             handleRegisterTriggers(data.payload || data);
             break;
 
+        case 'cancel_agent_run':
+            agentExecutor.cancel(data.run_id);
+            cancelAgentChats(data.run_id);
+            break;
+        case 'finish_agent_run':
+            agentExecutor.finish(data.run_id);
+            cancelAgentChats(data.run_id);
+            break;
+        case 'agent_chat':
+            handleAgentChat(data.payload || data);
+            break;
+        case 'prompt_response':
+        case 'flow_trigger_response':
+            // Status replies are for the requesting companion.
+            break;
         case 'kill_switch':
             handleKillSwitch();
             break;
@@ -579,388 +608,60 @@ function captureDOMSnapshotInjected() {
 }
 
 async function handleCaptureDom(payload) {
-    const transactionId = payload.transaction_id || payload.transactionId || '';
-    try {
-        let tabId = null;
-        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (activeTab) tabId = activeTab.id;
-
-        if (!tabId) {
-            sendToDesktop({
-                type: 'dom_snapshot',
-                source: 'extension',
-                transaction_id: transactionId,
-                status: 'error',
-                message: 'No active tab found',
-            });
-            return;
-        }
-
-        const result = await chrome.scripting.executeScript({
-            target: { tabId },
-            func: captureDOMSnapshotInjected,
-        });
-
-        const snapshot = result[0]?.result;
-        if (!snapshot) throw new Error('DOM capture returned null');
-
-        addLog(`[DOM] Captured ${snapshot.elementCount} elements from ${snapshot.url}`);
-        sendToDesktop({
-            type: 'dom_snapshot',
-            source: 'extension',
-            transaction_id: transactionId,
-            status: 'success',
-            snapshot,
-        });
-    } catch (e) {
-        addLog(`[DOM] Capture failed: ${e.message}`);
-        sendToDesktop({
-            type: 'dom_snapshot',
-            source: 'extension',
-            transaction_id: transactionId,
-            status: 'error',
-            message: e.message,
-        });
-    }
+    return agentExecutor.capture(payload);
 }
 
 async function handleExecuteSingleStep(payload) {
-    const transactionId = payload.transaction_id || payload.transactionId || '';
-    const step = payload.step;
-    const stepIndex = payload.step_index || 0;
+    return agentExecutor.step(payload);
+}
 
-    // Keep service worker alive during agentic loop
-    chrome.alarms.create('keepalive', { periodInMinutes: 0.4 });
-
-    if (!step || !step.action) {
-        sendToDesktop({
-            type: 'step_result',
-            source: 'extension',
-            transaction_id: transactionId,
-            status: 'error',
-            message: 'Invalid step: missing action',
-        });
-        return;
+function cancelAgentChats(runId) {
+    for (const [id, request] of pendingAgentChats) {
+        if (request.runId !== runId) continue;
+        request.cancelled = true;
+        if (request.tabId) chrome.tabs.remove(request.tabId).catch(() => {});
+        pendingAgentChats.delete(id);
     }
+}
 
-    addLog(`[Agentic] Executing step ${stepIndex}: ${step.action}`);
-    sendToDesktop({
-        type: 'execution_status',
-        source: 'extension',
-        transaction_id: transactionId,
-        status: 'step',
-        step: stepIndex + 1,
-        action: step.action,
-        message: `Executing: ${step.action}`,
-    });
-
-    let activeTabId = null;
+async function handleAgentChat(payload) {
+    const id = payload.request_id;
+    const request = {runId: payload.run_id, tabId: null, cancelled: false};
+    const check = () => {
+        if (request.cancelled || agentExecutor.isClosed(request.runId)) throw new Error('Execution cancelled');
+    };
+    if (!id?.startsWith('agent-chat-') || typeof payload.prompt !== 'string') return;
+    pendingAgentChats.set(id, request);
     try {
-        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (activeTab) activeTabId = activeTab.id;
-    } catch (_) {}
-
-    try {
-        switch (step.action) {
-            case 'open_url': {
-                const url = step.params?.url;
-                if (!url) throw new Error('Missing url param');
-                const tab = await chrome.tabs.create({ url, active: true });
-                activeTabId = tab.id;
-                await waitForTabLoad(activeTabId, 15000);
-                await sleep(3000); // Extra time for YouTube/heavy pages to fully render
-                break;
-            }
-            case 'click_element': {
-                if (!activeTabId) throw new Error('No active tab');
-                // Prefer target_id (data-autonion-id) for precise targeting
-                const targetId = step.params?.target_id;
-                if (targetId) {
-                    const result = await chrome.scripting.executeScript({
-                        target: { tabId: activeTabId },
-                        func: (tid) => {
-                            const el = document.querySelector(`[data-autonion-id="${tid}"]`);
-                            if (!el) return { error: `Element with id "${tid}" not found` };
-                            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            el.click();
-                            return { success: true, text: (el.textContent || '').trim().substring(0, 50) };
-                        },
-                        args: [targetId],
-                    });
-                    if (result[0]?.result?.error) throw new Error(result[0].result.error);
-                } else {
-                    // Fallback to text-based clicking
-                    const clickIndex = step.params?.index ?? 0;
-                    const result = await chrome.scripting.executeScript({
-                        target: { tabId: activeTabId },
-                        func: executeDOMClick,
-                        args: [step.params.target, step.params.type || 'text', clickIndex],
-                    });
-                    if (result[0]?.result?.error) throw new Error(result[0].result.error);
-                }
-                await sleep(2000);
-                break;
-            }
-            case 'type_into': {
-                if (!activeTabId) throw new Error('No active tab');
-                const targetId = step.params?.target_id;
-                if (targetId) {
-                    const result = await chrome.scripting.executeScript({
-                        target: { tabId: activeTabId },
-                        func: (tid, text, pressEnter) => {
-                            const el = document.querySelector(`[data-autonion-id="${tid}"]`);
-                            if (!el) return { error: `Element with id "${tid}" not found` };
-                            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            el.focus();
-                            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
-                                || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-                            if (nativeSetter) nativeSetter.call(el, text);
-                            else el.value = text;
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            if (pressEnter) {
-                                el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                                el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                            }
-                            return { success: true, enterPressed: !!pressEnter };
-                        },
-                        args: [targetId, step.params.text, !!step.params.pressEnter],
-                    });
-                    if (result[0]?.result?.error) throw new Error(result[0].result.error);
-                } else {
-                    const shouldEnter = !!step.params.pressEnter;
-                    const result = await chrome.scripting.executeScript({
-                        target: { tabId: activeTabId },
-                        func: executeDOMType,
-                        args: [step.params.target, step.params.text, step.params.type || 'label', shouldEnter],
-                    });
-                    if (result[0]?.result?.error) throw new Error(result[0].result.error);
-                }
-                await sleep(step.params?.pressEnter ? 2500 : 800);
-                break;
-            }
-            case 'press_key': {
-                if (!activeTabId) throw new Error('No active tab');
-                const key = step.params?.key || 'Enter';
-                await chrome.scripting.executeScript({
-                    target: { tabId: activeTabId },
-                    func: executeDOMPressKey,
-                    args: [key, step.params?.target || null, step.params?.type || 'label'],
-                });
-                await sleep(1500);
-                break;
-            }
-            case 'wait': {
-                const ms = step.params?.ms || 1000;
-                await sleep(Math.min(ms, 10000));
-                break;
-            }
-            case 'scroll_to': {
-                if (!activeTabId) throw new Error('No active tab');
-                await chrome.scripting.executeScript({
-                    target: { tabId: activeTabId },
-                    func: executeDOMScroll,
-                    args: [step.params.target, step.params.type || 'text'],
-                });
-                await sleep(500);
-                break;
-            }
-            case 'play_media': {
-                if (!activeTabId) throw new Error('No active tab');
-                addLog('[play_media/agentic] Starting media playback...');
-                await sleep(3000); // Wait for video to load
-
-                // Step 1: Get play button coordinates
-                const coordResult = await chrome.scripting.executeScript({
-                    target: { tabId: activeTabId },
-                    func: () => {
-                        const logs = [];
-                        logs.push(`URL: ${window.location.href}`);
-                        
-                        const video = document.querySelector('video');
-                        logs.push(`Video found: ${!!video}`);
-                        if (video) {
-                            logs.push(`State: paused=${video.paused}, time=${video.currentTime}, ready=${video.readyState}`);
-                            if (!video.paused && video.currentTime > 0) {
-                                logs.push('Already playing — no click needed');
-                                return { alreadyPlaying: true, logs };
-                            }
-                        }
-                        
-                        // Find the YouTube play button or video player center
-                        const ytBtn = document.querySelector('.ytp-play-button');
-                        if (ytBtn) {
-                            const rect = ytBtn.getBoundingClientRect();
-                            const x = rect.left + rect.width / 2;
-                            const y = rect.top + rect.height / 2;
-                            logs.push(`Play button at (${x}, ${y}), size=${rect.width}x${rect.height}`);
-                            return { x, y, target: 'ytp-play-button', logs };
-                        }
-                        
-                        // Fallback: click center of video element
-                        if (video) {
-                            const rect = video.getBoundingClientRect();
-                            const x = rect.left + rect.width / 2;
-                            const y = rect.top + rect.height / 2;
-                            logs.push(`No play button found — using video center at (${x}, ${y})`);
-                            return { x, y, target: 'video-center', logs };
-                        }
-                        
-                        logs.push('No video or play button found');
-                        return { x: null, y: null, logs };
-                    },
-                });
-                
-                const coords = coordResult[0]?.result;
-                if (coords?.logs) coords.logs.forEach(l => addLog(`[play_media] ${l}`));
-                
-                if (coords?.alreadyPlaying) {
-                    addLog('[play_media] Video already playing — done');
-                    break;
-                }
-                
-                if (coords?.x != null && coords?.y != null) {
-                    // Step 2: Use chrome.debugger for trusted click
-                    try {
-                        addLog(`[play_media] Sending trusted click at (${coords.x}, ${coords.y}) via debugger`);
-                        const debugTarget = { tabId: activeTabId };
-                        await chrome.debugger.attach(debugTarget, '1.3');
-                        
-                        await chrome.debugger.sendCommand(debugTarget, 'Input.dispatchMouseEvent', {
-                            type: 'mousePressed',
-                            x: Math.round(coords.x),
-                            y: Math.round(coords.y),
-                            button: 'left',
-                            clickCount: 1,
-                        });
-                        await sleep(50);
-                        await chrome.debugger.sendCommand(debugTarget, 'Input.dispatchMouseEvent', {
-                            type: 'mouseReleased',
-                            x: Math.round(coords.x),
-                            y: Math.round(coords.y),
-                            button: 'left',
-                            clickCount: 1,
-                        });
-                        
-                        await chrome.debugger.detach(debugTarget);
-                        addLog('[play_media] Trusted click sent successfully');
-                    } catch (dbgErr) {
-                        addLog(`[play_media] Debugger click failed: ${dbgErr.message}, trying content script fallback`);
-                        // Fallback: content script click
-                        await chrome.scripting.executeScript({
-                            target: { tabId: activeTabId },
-                            func: () => {
-                                const ytBtn = document.querySelector('.ytp-play-button');
-                                if (ytBtn) ytBtn.click();
-                                const video = document.querySelector('video');
-                                if (video) video.play().catch(() => {});
-                            },
-                        });
-                    }
-                }
-                
-                // Step 3: Verify playback
-                await sleep(2000);
-                const verifyResult = await chrome.scripting.executeScript({
-                    target: { tabId: activeTabId },
-                    func: () => {
-                        const v = document.querySelector('video');
-                        return { 
-                            playing: v ? !v.paused : false, 
-                            currentTime: v?.currentTime || 0,
-                            paused: v?.paused 
-                        };
-                    },
-                });
-                const vr = verifyResult[0]?.result;
-                addLog(`[play_media] Verification: playing=${vr?.playing}, time=${vr?.currentTime}`);
-                
-                // If still not playing, try one more debugger click
-                if (vr?.paused) {
-                    addLog('[play_media] Still paused — retrying debugger click on video center');
-                    try {
-                        const centerResult = await chrome.scripting.executeScript({
-                            target: { tabId: activeTabId },
-                            func: () => {
-                                const v = document.querySelector('video');
-                                if (!v) return null;
-                                const r = v.getBoundingClientRect();
-                                return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-                            },
-                        });
-                        const vc = centerResult[0]?.result;
-                        if (vc) {
-                            const dt = { tabId: activeTabId };
-                            await chrome.debugger.attach(dt, '1.3');
-                            await chrome.debugger.sendCommand(dt, 'Input.dispatchMouseEvent', {
-                                type: 'mousePressed', x: Math.round(vc.x), y: Math.round(vc.y), button: 'left', clickCount: 1,
-                            });
-                            await sleep(50);
-                            await chrome.debugger.sendCommand(dt, 'Input.dispatchMouseEvent', {
-                                type: 'mouseReleased', x: Math.round(vc.x), y: Math.round(vc.y), button: 'left', clickCount: 1,
-                            });
-                            await chrome.debugger.detach(dt);
-                            addLog('[play_media] Retry click sent');
-                        }
-                    } catch (_) {}
-                    
-                    await sleep(2000);
-                    const finalCheck = await chrome.scripting.executeScript({
-                        target: { tabId: activeTabId },
-                        func: () => {
-                            const v = document.querySelector('video');
-                            return { playing: v ? !v.paused : false, time: v?.currentTime || 0 };
-                        },
-                    });
-                    const fc = finalCheck[0]?.result;
-                    addLog(`[play_media] Final check: playing=${fc?.playing}, time=${fc?.time}`);
-                }
-                
-                break;
-            }
-            default:
-                addLog(`[Agentic] Unknown action: ${step.action}`);
-        }
-
-        // Capture fresh DOM after step execution
-        let snapshot = null;
+        check();
+        const settings = await chrome.storage.local.get(['aiPlatform']);
+        check();
+        const platform = settings.aiPlatform || 'chatgpt';
+        const url = platform === 'gemini' ? 'https://gemini.google.com/app' : 'https://chatgpt.com/?temporary-chat=true';
+        // A dedicated inactive reasoning tab cannot replace the run's target tab.
+        const tab = await chrome.tabs.create({url, active: false});
+        request.tabId = tab.id;
+        check();
+        await waitForTabLoad(tab.id, 15000);
+        check();
+        await sleep(1000);
+        check();
+        const message = {type: 'INJECT_PROMPT', transactionId: id,
+            prompt: 'Respond to the messages described by this JSON. Follow their system instructions and return only the requested output. Do not execute browser actions yourself.\n' + payload.prompt};
         try {
-            // Re-query active tab (might have changed after navigation)
-            const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (currentTab) activeTabId = currentTab.id;
-
-            if (activeTabId) {
-                const domResult = await chrome.scripting.executeScript({
-                    target: { tabId: activeTabId },
-                    func: captureDOMSnapshotInjected,
-                });
-                snapshot = domResult[0]?.result || null;
-            }
-        } catch (domErr) {
-            addLog(`[Agentic] DOM re-capture failed: ${domErr.message}`);
+            await chrome.tabs.sendMessage(tab.id, message);
+        } catch (_) {
+            check();
+            await chrome.scripting.executeScript({target: {tabId: tab.id}, files: [
+                platform === 'gemini' ? 'content_scripts/gemini.js' : 'content_scripts/chatgpt.js']});
+            check();
+            await chrome.tabs.sendMessage(tab.id, message);
         }
-
-        sendToDesktop({
-            type: 'step_result',
-            source: 'extension',
-            transaction_id: transactionId,
-            status: 'success',
-            step_index: stepIndex,
-            action: step.action,
-            snapshot,
-        });
-
-    } catch (e) {
-        addLog(`[Agentic] Step ${stepIndex} failed: ${e.message}`);
-        sendToDesktop({
-            type: 'step_result',
-            source: 'extension',
-            transaction_id: transactionId,
-            status: 'error',
-            step_index: stepIndex,
-            action: step.action,
-            message: e.message,
-        });
+    } catch (error) {
+        pendingAgentChats.delete(id);
+        if (request.tabId) chrome.tabs.remove(request.tabId).catch(() => {});
+        sendToDesktop({type: 'agent_chat_result', source: 'extension', request_id: id,
+            status: 'error', message: error.message});
     }
 }
 
@@ -1250,6 +951,17 @@ async function injectPromptIntoChatbot(platform, prompt, transactionId) {
 // ══════════════════════════════════════════════════════════════
 
 async function handleChatbotResponse(responseText, transactionId) {
+    if (transactionId?.startsWith('agent-chat-')) {
+        const request = pendingAgentChats.get(transactionId);
+        if (!request) return; // A late/cancelled reasoning response is never a plan.
+        pendingAgentChats.delete(transactionId);
+        if (request.tabId) chrome.tabs.remove(request.tabId).catch(() => {});
+        if (request.cancelled || agentExecutor.isClosed(request.runId)) return;
+        sendToDesktop({type: 'agent_chat_result', source: 'extension', request_id: transactionId,
+            status: responseText ? 'success' : 'error', content: responseText,
+            message: responseText ? undefined : 'The browser chatbot returned no response.'});
+        return;
+    }
     addLog(`Chatbot response received [${transactionId?.slice(0, 8)}]`);
     broadcastToPopup({ type: 'chatbot_raw', response: responseText?.slice(0, 200) });
 
@@ -2178,7 +1890,13 @@ function executeDOMSelect(target, value) {
 // ══════════════════════════════════════════════════════════════
 
 function handleKillSwitch() {
+    agentExecutor.cancelAll();
+    for (const request of [...pendingAgentChats.values()]) {
+        agentExecutor.cancel(request.runId);
+        cancelAgentChats(request.runId);
+    }
     killSwitchActive = true;
+    flowBrowser.cancelAll();
     addLog('🛑 KILL SWITCH ACTIVATED — all executions halted');
     broadcastToPopup({ type: 'kill_switch', active: true });
     sendToDesktop({
