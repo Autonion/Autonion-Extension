@@ -161,16 +161,39 @@
                 }
                 throw new Error('Cannot create a unique selector for this element.');
             };
+            const controlText = control => {
+                if (control.matches('input[type=checkbox],input[type=radio]')) {
+                    return control.indeterminate ? 'mixed' : String(control.checked);
+                }
+                return control.value;
+            };
             const textOf = el => {
-                if (el.matches('input,textarea,select')) return el.value;
+                if (el.matches('input,textarea,select')) return controlText(el);
                 const copy = el.cloneNode(true);
                 const originals = [...el.querySelectorAll('*')];
                 [...copy.querySelectorAll('*')].forEach((node, index) => {
                     const original = originals[index];
                     if (!isVisible(original) || original.matches('button,[role=button],svg,script,style,[hidden]')) node.remove();
-                    else if (original.matches('input,textarea,select')) node.replaceWith(document.createTextNode(original.value));
+                    else if (original.matches('input,textarea,select')) node.replaceWith(document.createTextNode(controlText(original)));
+                    else if (original.matches('br')) node.replaceWith(' ');
+                    else if (/^(block|flex|grid|table|list-item|flow-root)/.test(getComputedStyle(original).display)) {
+                        node.before(' ');
+                        node.after(' ');
+                    }
                 });
                 return (copy.textContent || '').replace(/\s+/g, ' ').trim();
+            };
+            // This function is injected into the same isolated world on each
+            // request. A selector alone cannot identify a row after a redraw.
+            const identities = globalThis.__autonionFlowRowIds ??= new WeakMap();
+            const identifyRow = row => {
+                const text = textOf(row);
+                let saved = identities.get(row);
+                if (!saved || saved.text !== text) {
+                    saved = { text, id: crypto.getRandomValues(new Uint32Array(4)).join('-') };
+                    identities.set(row, saved);
+                }
+                return { selector: selectorFor(row), id: saved.id };
             };
             const unique = selector => {
                 if (!selector) throw new Error('Pick a browser element first.');
@@ -265,15 +288,56 @@
                 const names = options.fieldNames ? options.fieldNames.split(',').map(keyOf) : [];
                 if (names.some(n => !n) || new Set(names).size !== names.length) throw new Error('Field names must be nonempty and unique.');
                 if (names.some(n => /^column_\d+$/.test(n))) throw new Error('column_N names are reserved; use names such as first_name, last_name, email.');
-                let rows, headers = [], mode = 'repeated children';
+                const headers = new Map(), columnByCell = new Map();
+                let rows, mode = 'repeated children';
                 if (options.rowSelector) {
                     rows = [...element.querySelectorAll(options.rowSelector)];
                     mode = 'CSS rows';
                 } else if (element.matches('table,tbody,thead,[role=table],[role=grid]')) {
                     rows = [...element.querySelectorAll('tr,[role=row]')].filter(r => r.closest('table,[role=table],[role=grid]') === (element.closest('table,[role=table],[role=grid]') || element));
-                    const heading = rows.find(r => r.querySelector('th,[role=columnheader]') && !r.querySelector('td,[role=cell],[role=gridcell]'));
-                    if (heading) headers = [...heading.querySelectorAll('th,[role=columnheader],td')].map(textOf).map(keyOf);
-                    rows = rows.filter(r => r.querySelector('td,[role=cell],[role=gridcell]') && r !== heading);
+                    // Calculate logical positions before removing hidden cells or
+                    // rows. DOM cellIndex counts physical siblings, ignoring spans.
+                    const occupiedUntil = new Map();
+                    const dataRows = [];
+                    let group;
+                    const positive = (value, fallback) => {
+                        if (value == null) return fallback;
+                        const n = Number(value);
+                        if (!Number.isSafeInteger(n) || n < 1) throw new Error('Invalid table column or span.');
+                        return n;
+                    };
+                    rows.forEach((row, index) => {
+                        const section = row.closest('thead,tbody,tfoot,[role=rowgroup]');
+                        if (section !== group) {
+                            occupiedUntil.clear();
+                            group = section;
+                        }
+                        const cells = [...row.children].filter(c =>
+                            c.matches('th,td,[role=columnheader],[role=rowheader],[role=cell],[role=gridcell]'));
+                        const heading = cells.length && cells.every(c => c.matches('th,[role=columnheader]'));
+                        let column = positive(row.getAttribute('aria-colindex'), 1);
+                        for (const cell of cells) {
+                            while (occupiedUntil.get(column) > index) column++;
+                            const start = positive(cell.getAttribute('aria-colindex'), column);
+                            const width = positive(cell.getAttribute('aria-colspan'), cell.colSpan || 1);
+                            const height = positive(cell.getAttribute('aria-rowspan'), cell.rowSpan === 0 ? rows.length : cell.rowSpan || 1);
+                            if (start < column || width > 1000 || !Number.isSafeInteger(start + width)) {
+                                throw new Error('Ambiguous table columns. Check cell positions and spans.');
+                            }
+                            for (let i = start; i < start + width; i++) {
+                                if (occupiedUntil.get(i) > index) throw new Error('Overlapping table cells.');
+                                occupiedUntil.set(i, index + height);
+                            }
+                            // A merged cell has no single unambiguous field alias.
+                            if (width === 1) {
+                                columnByCell.set(cell, start);
+                                if (heading) headers.set(start, keyOf(textOf(cell)));
+                            }
+                            column = start + width;
+                        }
+                        if (cells.some(c => c.matches('td,[role=cell],[role=gridcell]'))) dataRows.push(row);
+                    });
+                    rows = dataRows;
                     mode = 'table rows';
                 } else {
                     const record = 'li,[role=listitem],article,[role=row]';
@@ -322,18 +386,16 @@
                         if (!cells.length && !options.columnSelector && !inlineText) cells = [...row.children].filter(el => isVisible(el) && !el.matches('button,[role=button],svg,h1,h2,h3,h4,h5,h6,script,style'));
                         if (options.columnSelector && !cells.length) throw new Error(`Column selector matched no cells in record ${records.length + 1}.`);
                         if (!cells.length) {
-                            aliases.push(headers[0]);
+                            aliases.push(headers.get(1));
                             return [textOf(row)];
                         }
                         const values = [];
-                        cells.forEach((cell, index) => {
+                        cells.forEach(cell => {
                             if (!isVisible(cell)) return;
                             // column_N counts visible fields. Header aliases instead
                             // follow the original table position, including hidden cells.
-                            const position = cell.closest('td,th,[role=cell],[role=gridcell]');
-                            const ariaIndex = Number(position?.getAttribute('aria-colindex'));
-                            const column = ariaIndex > 0 ? ariaIndex - 1 : position?.cellIndex ?? index;
-                            aliases.push(headers[column]);
+                            const position = cell.closest('td,th,[role=cell],[role=gridcell],[role=rowheader]');
+                            aliases.push(headers.get(columnByCell.get(position)));
                             values.push(textOf(cell));
                         });
                         return values;
@@ -345,7 +407,9 @@
                         const alias = names[index] || aliases[index];
                         if (alias && !/^column_\d+$/.test(alias) && !Object.hasOwn(fields, alias)) fields[alias] = value;
                     });
-                    records.push({ name: columns.join(' | '), value: columns.join(' | '), fields, selector: selectorFor(members[0]), columns });
+                    records.push({ name: columns.join(' | '), value: columns.join(' | '), fields,
+                        selector: selectorFor(members[0]), columns,
+                        ...(options.clickEachItem ? { members: members.map(identifyRow) } : {}) });
                 }
                 return { children: records, count: records.length, mode,
                     note: 'Snapshot of currently loaded DOM rows. Virtualized or paginated rows must be loaded before extraction.' };
@@ -353,6 +417,13 @@
             const disabled = () => element.matches(':disabled') || element.closest('[aria-disabled="true" i],[inert]');
             if (operation === 'fill') {
                 const checkWritable = () => {
+                    if (element.matches('input') &&
+                        !['text','search','tel','url','email','password','number','date','time','datetime-local','month','week'].includes(element.type)) {
+                        throw new Error('Selected input does not accept text.');
+                    }
+                    if (!element.matches('input,textarea') && !element.isContentEditable) {
+                        throw new Error('Selected destination is not an editable text field.');
+                    }
                     const readOnly = element.closest('[aria-readonly]')?.getAttribute('aria-readonly');
                     if (!element.isConnected || !isVisible(element) || disabled() || element.readOnly ||
                         readOnly?.trim().toLowerCase() === 'true') {
@@ -361,28 +432,75 @@
                 };
                 checkWritable();
                 if (options.postAction && options.postAction !== 'none') throw new Error('Browser DOM Type Text does not send post-action keys. Use an explicit Click node for the next action.');
-                const previous = element.isContentEditable ? element.textContent : element.value;
-                const value = (options.replace === false ? previous ?? '' : '') + String(options.text ?? '');
+                const append = options.replace === false;
+                const text = String(options.text ?? '');
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
                 element.focus();
                 // Focus handlers may synchronously lock or replace the editor.
                 checkWritable();
-                if (element.matches('input,textarea')) {
+                const native = element.matches('input,textarea');
+                const previous = native ? element.value : element.textContent;
+                const value = append ? previous + text : text;
+                if (native) {
+                    // Chrome sanitizes e.g. invalid numbers to the empty string.
+                    // Test the value on a detached control before touching the page.
+                    const probe = element.cloneNode(false);
+                    probe.value = value;
+                    if (probe.value !== value || (element.maxLength >= 0 && value.length > element.maxLength) ||
+                        !probe.validity.valid) {
+                        throw new Error('The requested value is invalid for this field.');
+                    }
                     const prototype = element.matches('textarea') ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, value);
-                } else if (element.isContentEditable) element.textContent = value;
-                else throw new Error('Selected destination is not an editable text field.');
+                } else if (append) {
+                    element.append(document.createTextNode(text));
+                } else {
+                    element.textContent = value;
+                }
                 element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
                 element.dispatchEvent(new Event('change', { bubbles: true }));
                 await new Promise(r => setTimeout(r, 120));
-                if (!element.isConnected || (element.isContentEditable ? element.textContent : element.value) !== value) throw new Error('The destination did not retain the requested value.');
+                if (!element.isConnected || (native ? element.value : element.textContent) !== value) throw new Error('The destination did not retain the requested value.');
                 return { status: 'verified' };
             }
-            if (operation === 'click' || operation === 'double_click' || operation === 'right_click') {
-                if (!isVisible(element) || disabled()) throw new Error('Selected element is hidden or disabled.');
+            if (['click', 'clickRecord', 'double_click', 'right_click'].includes(operation)) {
+                const checkTarget = () => {
+                    if (!element.isConnected || !isVisible(element) || disabled()) {
+                        throw new Error('Selected element is hidden or disabled.');
+                    }
+                    if (unique(target.selector) !== element) throw new Error('The selected element changed.');
+                    if (operation === 'clickRecord') {
+                        const members = options.members;
+                        if (!Array.isArray(members) || !members.length || members[0].selector !== target.selector) {
+                            throw new Error('Missing record identity. Preview the iterator again.');
+                        }
+                        const container = unique(options.container);
+                        for (const member of members) {
+                            const row = unique(member.selector);
+                            const expected = identities.get(row);
+                            if (!container.contains(row) || !isVisible(row) || !expected ||
+                                expected.id !== member.id || expected.text !== textOf(row)) {
+                                throw new Error('Iterator record changed. Refresh the source before clicking.');
+                            }
+                        }
+                    }
+                };
+                checkTarget();
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
-                if (operation === 'right_click') element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
-                else { element.click(); if (operation === 'double_click') { element.click(); element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 })); } }
+                checkTarget();
+                if (operation === 'right_click') {
+                    element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+                } else {
+                    element.click();
+                    if (operation === 'double_click') {
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                        checkTarget();
+                        element.click();
+                        await Promise.resolve();
+                        checkTarget();
+                        element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }));
+                    }
+                }
                 return { status: 'dispatched' };
             }
             if (operation === 'scroll') {

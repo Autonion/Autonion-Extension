@@ -362,3 +362,142 @@ test('hidden-only records are excluded before grouping while visible blank field
     assert.deepEqual((await run(page,'extract','#grid')).children.map(c=>c.name),['valid']);
     await page.close();
 });
+
+test('fill refuses non-text inputs and checks value sanitization before mutation', async t => {
+    const page = await fixture(`<input type="checkbox" checked value="original"><input type="radio" value="choice">
+      <input type="submit" value="Save"><input type="button" value="Action"><input type="number" min="4" step="2" value="42">
+      <input type="date" value="2025-02-28"><input maxlength="3" value="abc"><input id="switch" value="hold" onfocus="this.type='checkbox'">
+      <script>window.edits = 0; oninput = onchange = () => edits++</script>`);
+    t.after(() => page.close());
+    for (const type of ['checkbox','radio','button','submit','number','date']) {
+        assert.ok((await run(page,'fill', 'input[type=' + type + ']', {text:'abc!'})).error);
+    }
+    for (const [selector,text] of [['[maxlength]','longer'],['#switch','X'],['input[type=number]','3'],['input[type=number]','11']]) {
+        assert.ok((await run(page,'fill',selector,{text})).error);
+    }
+    assert.deepEqual(await page.evaluate(() => [edits, ...[...document.querySelectorAll('input')].map(i=>i.value)]),
+        [0,'original','choice','Save','Action','42','2025-02-28','abc','hold']);
+    assert.equal((await run(page,'fill','input[type=number]',{text:'88'})).status,'verified');
+});
+
+test('append reads the value after focus and preserves rich editor children and listeners', async t => {
+    const page = await fixture(`<input value="old" onfocus="this.value='updated'">
+      <div id="rich" contenteditable><b>First</b><br><a href="#anchor">Second</a></div>`);
+    t.after(() => page.close());
+    await page.evaluate(() => { window.originalLink = document.querySelector('a'); });
+    for (const selector of ['input','#rich']) {
+        assert.equal((await run(page,'fill',selector,{text:'<X>',replace:false})).status,'verified');
+    }
+    assert.equal(await page.locator('input').inputValue(),'updated<X>');
+    assert.equal(await page.locator('#rich').innerHTML(),'<b>First</b><br><a href="#anchor">Second</a>&lt;X&gt;');
+    assert.ok(await page.evaluate(() => document.querySelector('a') === originalLink));
+});
+
+test('table field aliases follow spans, hidden rows and sparse grid coordinates', async t => {
+    const page = await fixture(`<table id="prices"><tr><th>Name</th><th>City</th><th>Price</th></tr>
+      <tr><td colspan="2">Book London</td><td>10</td></tr>
+      <tr hidden><td rowspan="2">Bag</td><td>NY</td><td>15</td></tr>
+      <tr><td>Paris</td><td><span>25</span></td></tr></table>
+      <div role="grid"><div role="row"><span role="columnheader" aria-colindex="2">Name</span><span role="columnheader" aria-colindex="4">Price</span></div>
+      <div role="row"><span role="gridcell" aria-colindex="2">Book</span><span role="gridcell" aria-colindex="4">99</span></div></div>`);
+    t.after(() => page.close());
+    const table = await run(page,'extract','#prices');
+    assert.deepEqual(table.children.map(r=>r.fields), [
+        {column_1:'Book London', column_2:'10', price:'10'},
+        {column_1:'Paris', city:'Paris', column_2:'25', price:'25'}
+    ]);
+    const grid = await run(page,'extract','[role=grid]');
+    assert.deepEqual(grid.children[0].fields,{column_1:'Book', name:'Book', column_2:'99', price:'99'});
+    await page.locator('[role=gridcell]').last().evaluate(el => el.setAttribute('aria-colindex','2'));
+    assert.match((await run(page,'extract','[role=grid]')).error,/Ambiguous/);
+});
+
+test('guarded record clicks reject shifted, replaced, recycled and detached rows', async t => {
+    const page = await fixture(`<ol id="items"><li>A</li><li>B</li><li>C</li></ol>
+      <ol id="fixed"><li id="first">First</li><li id="last">Last</li></ol>
+      <script>window.hits=[];document.onclick=e=>hits.push(e.target.textContent)</script>`);
+    t.after(() => page.close());
+    const extract = async container => (await run(page,'extract',container,{clickEachItem:true})).children;
+    const click = (container,row) => run(page,'clickRecord',row.selector,{container,members:row.members});
+    const rows = await extract('#items');
+    assert.equal((await click('#items',rows[0])).status,'dispatched');
+    await page.locator('#items li').first().evaluate(el=>el.remove());
+    assert.match((await click('#items',rows[1])).error,/record changed/);
+    const fixed = await extract('#fixed');
+    await page.locator('#first').evaluate(el=>el.remove());
+    assert.equal((await click('#fixed',fixed[1])).status,'dispatched');
+    await page.locator('#last').evaluate(el=>el.replaceWith(el.cloneNode(true)));
+    assert.match((await click('#fixed',fixed[1])).error,/record changed/);
+    const fresh = await extract('#fixed');
+    await page.locator('#last').evaluate(el=>el.textContent='Recycled');
+    assert.match((await click('#fixed',fresh[0])).error,/record changed/);
+    assert.ok((await run(page,'clickRecord','#last')).error);
+    assert.deepEqual(await page.evaluate(()=>hits),['A','Last']);
+});
+
+test('grouped records verify every member before clicking the first', async t => {
+    const page = await fixture('<ul><li>First</li><li>Last</li></ul>');
+    t.after(() => page.close());
+    const {children:[row]}=await run(page,'extract','ul',{groupSize:2,clickEachItem:true});
+    await page.locator('li').last().evaluate(el=>el.textContent='New');
+    assert.match((await run(page,'clickRecord',row.selector,{container:'ul',members:row.members})).error,/record changed/);
+});
+
+test('checkbox and radio state and intentional line breaks survive extraction', async t => {
+    const page = await fixture(`<table><tr><th>Address</th><th>Active</th><th>Chosen</th></tr>
+      <tr><td>First<br>Last</td><td><input type=checkbox checked></td><td><input type=radio></td></tr>
+      <tr><td><div>New</div><div>York</div></td><td><input type=checkbox></td><td><input type=radio checked></td></tr></table>
+      <ul><li><input type=checkbox checked><input type=checkbox></li></ul>`);
+    t.after(() => page.close());
+    const {children}=await run(page,'extract','table');
+    assert.deepEqual(children.map(({fields:f})=>[f.address,f.active,f.chosen]),
+        [['First Last','true','false'],['New York','false','true']]);
+    assert.deepEqual((await run(page,'extract','ul')).children[0].columns,['true','false']);
+});
+
+test('a double click stops if the target is replaced or disabled between events', async t => {
+    const page = await fixture(`<button id="ok">ok</button><button id="disable" onclick="this.disabled=true">disable</button>
+      <button id="swap" onclick="this.replaceWith(this.cloneNode(true))">swap</button>
+      <button id="end" onclick="if (++count===2) this.hidden=true">hide</button>
+      <script>window.count=0;window.hits=[];document.onclick=e=>hits.push(e.target.id);document.ondblclick=e=>hits.push('double-'+e.target.id)</script>`);
+    t.after(() => page.close());
+    for (const id of ['disable','swap','end']) assert.ok((await run(page,'double_click','#'+id)).error);
+    assert.equal((await run(page,'double_click','#ok')).status,'dispatched');
+    assert.deepEqual(await page.evaluate(()=>hits),['disable','swap','end','end','ok','ok','double-ok']);
+});
+
+test('record identity survives separate extension requests and rejects a later page change', async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    await page.setContent('<ol id="list"><li>A</li><li>B</li><li>C</li></ol><script>window.clicks=[];document.onclick=e=>clicks.push(e.target.textContent)</script>');
+    const replies = [];
+    const url = page.url();
+    const bridge = create({
+        chrome: {
+            tabs: {query:async()=>[{id:1,url}]},
+            scripting: {executeScript:async ({target,func,args})=>{
+                assert.deepEqual(target,{tabId:1,frameIds:[0]});
+                // Serialize the function afresh on each invocation, as Chrome does.
+                const result=await page.evaluate('(' + func.toString() + ')(...' + JSON.stringify(args) + ')');
+                return [{result}];
+            }},
+        },
+        send: message => replies.push(JSON.parse(JSON.stringify(message))),
+    });
+    const request=async (operation,selector,parameters)=>{
+        const requestId=String(replies.length);
+        await bridge.handle({operation,requestId,target:{tabId:1,url,frameId:0,selector},parameters});
+        const reply=replies.at(-1);
+        assert.equal(reply.requestId,requestId);
+        assert.equal(reply.type,'flow_browser_response');
+        return reply;
+    };
+    const response=await request('extract','#list',{clickEachItem:true,groupSize:1});
+    assert.equal(response.error,undefined);
+    const [first,second]=response.data.children;
+    const click=row=>request('clickRecord',row.selector,{container:'#list',members:row.members});
+    assert.equal((await click(first)).data.status,'dispatched');
+    await page.locator('li').first().evaluate(el=>el.remove());
+    assert.match((await click(second)).error,/record changed/);
+    assert.deepEqual(await page.evaluate(()=>clicks),['A']);
+});
