@@ -295,3 +295,70 @@ test('row-reverse scroll coordinates account for text direction', async () => {
     }
     await page.close();
 });
+
+test('read-only editors, including inherited and focus-time locks, reject writes without edit events', async () => {
+    const page = await fixture(`
+        <div id="locked" contenteditable="true" aria-readonly="true"><span>original</span></div>
+        <div role="grid" aria-readonly="TRUE"><div role="gridcell" id="child" contenteditable>child</div>
+          <input id="override" aria-readonly="false" value="allowed"></div>
+        <input id="input" aria-readonly="true" value="old">
+        <textarea id="later" onfocus="this.setAttribute('aria-readonly','true')">before</textarea>
+        <input id="native" readonly aria-readonly="false" value="native">`);
+    await page.evaluate(() => {
+        window.edits = [];
+        for (const event of ['input','change']) document.addEventListener(event, e => edits.push([event,e.target.id]));
+    });
+    for (const selector of ['#locked','#child','#input','#later','#native']) {
+        const before = await page.locator(selector).evaluate(el => el.value ?? el.innerHTML);
+        for (const replace of [true,false]) {
+            assert.match((await run(page, 'fill', selector, {text:'unwanted',replace})).error, /read-only/);
+            assert.equal(await page.locator(selector).evaluate(el => el.value ?? el.innerHTML),before);
+        }
+    }
+    assert.deepEqual(await page.evaluate(() => edits), []);
+    assert.equal((await run(page,'fill','#override',{text:'ok'})).status,'verified');
+    assert.equal(await page.inputValue('#override'),'ok');
+    await page.close();
+});
+
+test('mixed generic siblings require a row selector instead of discarding a minority', async () => {
+    const page = await fixture('<div id="rows"><div>A</div><div>B</div><div>C<span>extra</span></div></div>');
+    const auto = await run(page, 'extract', '#rows');
+    assert.match(auto.error,/row CSS selector/);
+    assert.equal(auto.children,undefined);
+    const selected = await run(page,'extract','#rows',{rowSelector:':scope > div'});
+    assert.equal(selected.count,3);
+    assert.deepEqual(selected.children.map(r=>r.name),['A','B','Cextra']);
+    await page.close();
+});
+
+test('layout wrappers keep a single nested semantic record intact', async () => {
+    const page = await fixture(`<div id="a"><ul><li><span>Solo</span><span>Item</span></li></ul></div>
+        <div id="b"><section><div role="list"><div role="listitem"><span>Solo</span><span>Item</span></div></div></section></div>
+        <main id="c"><section><article><span>Solo</span><span>Item</span></article></section></main>
+        <div id="d"><section><ul><li>A</li><li>B</li></ul></section></div>`);
+    for (const id of ['#a','#b','#c']) {
+        const result = await run(page,'extract',id,{fieldNames:'first,second'});
+        assert.deepEqual(result.children.map(r => r.columns),[['Solo','Item']]);
+        assert.equal(result.children[0].fields.second,'Item');
+    }
+    assert.deepEqual((await run(page,'extract','#d')).children.map(c=>c.name),['A','B']);
+    await page.close();
+});
+
+test('hidden-only records are excluded before grouping while visible blank fields survive', async () => {
+    const page = await fixture(`<table id="items"><tr><td hidden>ignored</td></tr><tr><td>A</td></tr>
+        <tr><td style="visibility:hidden">ignored</td></tr><tr><td>B</td></tr></table>
+        <table id="empty"><tr><td hidden>hidden</td></tr></table>
+        <table id="blank"><tr><td></td><td>valid</td></tr></table>
+        <div role="grid" id="grid"><div role="row"><span role="gridcell" hidden>bad</span></div>
+          <div role="row"><span role="gridcell">valid</span></div></div>`);
+    for (const opts of [{},{rowSelector:'tr'},{rowSelector:'tr',columnSelector:'td'}]) {
+        const data=await run(page,'extract','#items',{...opts,groupSize:2});
+        assert.deepEqual(data.children.map(c=>c.columns),[['A','B']]);
+    }
+    assert.match((await run(page,'extract','#empty')).error,/No data rows/);
+    assert.deepEqual((await run(page,'extract','#blank')).children[0].columns,['','valid']);
+    assert.deepEqual((await run(page,'extract','#grid')).children.map(c=>c.name),['valid']);
+    await page.close();
+});

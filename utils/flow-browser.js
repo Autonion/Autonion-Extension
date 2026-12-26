@@ -276,23 +276,35 @@
                     rows = rows.filter(r => r.querySelector('td,[role=cell],[role=gridcell]') && r !== heading);
                     mode = 'table rows';
                 } else {
-                    let candidates = [...element.children].filter(el => isVisible(el) && !el.matches('script,style,button,svg,h1,h2,h3,h4,h5,h6,header,footer'));
-                    // Unwrap one or more layout wrappers around a repeated list.
                     const record = 'li,[role=listitem],article,[role=row]';
-                    while (candidates.length === 1 && !candidates[0].matches(record) && candidates[0].children.length > 1) {
-                        candidates = [...candidates[0].children].filter(el => isVisible(el) && !el.matches('script,style,button,svg,h1,h2,h3,h4,h5,h6,header,footer'));
+                    const candidates = parent => [...parent.children].filter(el => isVisible(el) &&
+                        !el.matches('script,style,button,svg,h1,h2,h3,h4,h5,h6,header,footer'));
+                    rows = candidates(element);
+                    // Cross single-child layout shells, but never split a semantic row
+                    // or discard an inline value alongside a wrapped child.
+                    while (rows.length === 1 && !rows[0].matches(record)) {
+                        const wrapper = rows[0];
+                        if ([...wrapper.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.data.trim())) break;
+                        const inner = candidates(wrapper);
+                        if (!inner.length) break;
+                        rows = inner;
                     }
-                    const groups = new Map();
-                    for (const child of candidates) {
-                        const signature = child.matches(record) ? 'record' : `${child.tagName}|${[...child.children].map(c => c.tagName).join(',')}`;
-                        if (!groups.has(signature)) groups.set(signature, []);
-                        groups.get(signature).push(child);
+                    // A majority vote silently drops atypical records. Require an
+                    // explicit row selection when generic siblings disagree.
+                    const signatures = new Set(rows.map(child => child.matches(record) ? 'record' :
+                        [child.tagName, ...candidates(child).map(c => c.tagName)].join('|')));
+                    if (signatures.size > 1) {
+                        throw new Error('Several repeated groups found. Set a row CSS selector and preview again.');
                     }
-                    const ranked = [...groups.values()].sort((a, b) => b.length - a.length);
-                    if (ranked.length > 1 && ranked[0].length === ranked[1].length) throw new Error('Several repeated groups found. Set a row CSS selector and preview again.');
-                    rows = ranked[0] || [];
                 }
-                rows = rows.filter(isVisible);
+                const tableCells = ':scope > td,:scope > th,:scope > [role=cell],:scope > [role=gridcell],:scope > [role=rowheader]';
+                // Remove rows made entirely of hidden cells before counting, grouping
+                // or numbering records. Visible empty cells are legitimate values.
+                rows = rows.filter(row => {
+                    if (!isVisible(row)) return false;
+                    const cells = [...row.querySelectorAll(options.columnSelector || tableCells)];
+                    return cells.length === 0 || cells.some(isVisible);
+                });
                 if (!rows.length) throw new Error('No data rows found. Pick the containing table/list or set a row CSS selector.');
                 if (rows.length > 1000) throw new Error('More than 1000 rows found. Narrow the container or row selector.');
                 if (rows.length % groupSize) throw new Error('The number of items is not divisible by items per record; check the row selector.');
@@ -304,8 +316,10 @@
                     const aliases = [];
                     const columns = members.flatMap(row => {
                         let cells = options.columnSelector ? [...row.querySelectorAll(options.columnSelector)] :
-                            [...row.querySelectorAll(':scope > td,:scope > th,:scope > [role=cell],:scope > [role=gridcell]')];
-                        if (!cells.length && !options.columnSelector) cells = [...row.children].filter(el => isVisible(el) && !el.matches('button,[role=button],svg,h1,h2,h3,h4,h5,h6,script,style'));
+                            [...row.querySelectorAll(tableCells)];
+                        // Mixed inline text is a single value, not just its nested span.
+                        const inlineText = [...row.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.data.trim());
+                        if (!cells.length && !options.columnSelector && !inlineText) cells = [...row.children].filter(el => isVisible(el) && !el.matches('button,[role=button],svg,h1,h2,h3,h4,h5,h6,script,style'));
                         if (options.columnSelector && !cells.length) throw new Error(`Column selector matched no cells in record ${records.length + 1}.`);
                         if (!cells.length) {
                             aliases.push(headers[0]);
@@ -336,14 +350,23 @@
                 return { children: records, count: records.length, mode,
                     note: 'Snapshot of currently loaded DOM rows. Virtualized or paginated rows must be loaded before extraction.' };
             }
-            const disabled = element.matches(':disabled') || element.closest('[aria-disabled="true" i],[inert]');
+            const disabled = () => element.matches(':disabled') || element.closest('[aria-disabled="true" i],[inert]');
             if (operation === 'fill') {
-                if (!isVisible(element) || disabled || element.readOnly) throw new Error('Destination field is hidden, disabled, or read-only.');
+                const checkWritable = () => {
+                    const readOnly = element.closest('[aria-readonly]')?.getAttribute('aria-readonly');
+                    if (!element.isConnected || !isVisible(element) || disabled() || element.readOnly ||
+                        readOnly?.trim().toLowerCase() === 'true') {
+                        throw new Error('Destination field is hidden, disabled, or read-only.');
+                    }
+                };
+                checkWritable();
                 if (options.postAction && options.postAction !== 'none') throw new Error('Browser DOM Type Text does not send post-action keys. Use an explicit Click node for the next action.');
                 const previous = element.isContentEditable ? element.textContent : element.value;
                 const value = (options.replace === false ? previous ?? '' : '') + String(options.text ?? '');
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
                 element.focus();
+                // Focus handlers may synchronously lock or replace the editor.
+                checkWritable();
                 if (element.matches('input,textarea')) {
                     const prototype = element.matches('textarea') ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, value);
@@ -356,7 +379,7 @@
                 return { status: 'verified' };
             }
             if (operation === 'click' || operation === 'double_click' || operation === 'right_click') {
-                if (!isVisible(element) || disabled) throw new Error('Selected element is hidden or disabled.');
+                if (!isVisible(element) || disabled()) throw new Error('Selected element is hidden or disabled.');
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
                 if (operation === 'right_click') element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
                 else { element.click(); if (operation === 'double_click') { element.click(); element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 })); } }
