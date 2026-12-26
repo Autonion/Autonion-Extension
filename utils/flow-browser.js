@@ -299,18 +299,34 @@
                 const records = [];
                 for (let offset = 0; offset < rows.length; offset += groupSize) {
                     const members = rows.slice(offset, offset + groupSize);
+                    const aliases = [];
                     const columns = members.flatMap(row => {
                         let cells = options.columnSelector ? [...row.querySelectorAll(options.columnSelector)] :
                             [...row.querySelectorAll(':scope > td,:scope > th,:scope > [role=cell],:scope > [role=gridcell]')];
                         if (!cells.length && !options.columnSelector) cells = [...row.children].filter(el => isVisible(el) && !el.matches('button,[role=button],svg,h1,h2,h3,h4,h5,h6,script,style'));
                         if (options.columnSelector && !cells.length) throw new Error(`Column selector matched no cells in record ${records.length + 1}.`);
-                        return cells.length ? cells.filter(isVisible).map(textOf) : [textOf(row)];
+                        if (!cells.length) {
+                            aliases.push(headers[0]);
+                            return [textOf(row)];
+                        }
+                        const values = [];
+                        cells.forEach((cell, index) => {
+                            if (!isVisible(cell)) return;
+                            // column_N counts visible fields. Header aliases instead
+                            // follow the original table position, including hidden cells.
+                            const position = cell.closest('td,th,[role=cell],[role=gridcell]');
+                            const ariaIndex = Number(position?.getAttribute('aria-colindex'));
+                            const column = ariaIndex > 0 ? ariaIndex - 1 : position?.cellIndex ?? index;
+                            aliases.push(headers[column]);
+                            values.push(textOf(cell));
+                        });
+                        return values;
                     });
                     if (names.length && names.length !== columns.length) throw new Error(`Record ${records.length + 1} has ${columns.length} columns but ${names.length} field names. Adjust column selector or items per record.`);
                     const fields = Object.create(null);
                     columns.forEach((value, index) => {
                         fields[`column_${index + 1}`] = value;
-                        const alias = names[index] || headers[index];
+                        const alias = names[index] || aliases[index];
                         if (alias && !/^column_\d+$/.test(alias) && !Object.hasOwn(fields, alias)) fields[alias] = value;
                     });
                     records.push({ name: columns.join(' | '), value: columns.join(' | '), fields, selector: selectorFor(members[0]), columns });
@@ -321,7 +337,8 @@
             if (operation === 'fill') {
                 if (!isVisible(element) || element.disabled || element.readOnly) throw new Error('Destination field is hidden, disabled, or read-only.');
                 if (options.postAction && options.postAction !== 'none') throw new Error('Browser DOM Type Text does not send post-action keys. Use an explicit Click node for the next action.');
-                const value = String(options.text ?? '');
+                const previous = element.isContentEditable ? element.textContent : element.value;
+                const value = (options.replace === false ? previous ?? '' : '') + String(options.text ?? '');
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
                 element.focus();
                 if (element.matches('input,textarea')) {

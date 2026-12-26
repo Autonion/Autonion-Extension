@@ -4,7 +4,7 @@ const { create, domOperation } = require('../utils/flow-browser.js');
 const { chromium } = require('playwright');
 
 let browser;
-before(async () => { browser = await chromium.launch({ channel: 'msedge', headless: true }); });
+before(async () => { browser = await chromium.launch({ channel: process.env.AUTONION_BROWSER_CHANNEL || 'msedge', headless: true }); });
 after(async () => { await browser?.close(); });
 async function fixture(html) {
     const page = await browser.newPage();
@@ -26,6 +26,32 @@ test('table extraction maps headers and excludes headers, hidden rows and copy b
     assert.equal(data.children[0].fields.first_name, 'Arthur');
     assert.equal(data.children[1].fields.email, 'oliver@example.test');
     assert.equal(data.children[0].fields.column_2, 'Coleman');
+    await page.close();
+});
+
+test('hidden and selectively extracted cells keep original column aliases', async () => {
+    const page = await fixture(`<table id="people">
+      <tr><th hidden>ID</th><th>Name</th><th>Status</th><th>Email</th></tr>
+      <tr><td hidden>7</td><td>Ada</td><td style="display:none">active</td><td>a@example.test</td></tr>
+      <tr><td hidden>8</td><td>Sam</td><td>new</td><td>s@example.test</td></tr></table>`);
+    const data = await run(page, 'extract', '#people');
+    const [ada, sam] = data.children.map(c => c.fields);
+    assert.deepEqual(ada, {column_1:'Ada', name:'Ada', column_2:'a@example.test', email:'a@example.test'});
+    assert.equal(sam.status, 'new');
+    assert.equal(sam.email, 's@example.test');
+    const onlyEmail = await run(page, 'extract', '#people', {columnSelector:'td:last-child'});
+    assert.equal(onlyEmail.children[0].fields.email, 'a@example.test');
+    const named = await run(page, 'extract', '#people', {columnSelector:'td:last-child',fieldNames:'address'});
+    assert.equal(named.children[0].fields.address, 'a@example.test');
+    await page.close();
+});
+
+test('fill can append without changing the default replacement behavior', async () => {
+    const page = await fixture('<input id="field" value="first">');
+    await run(page,'fill','#field',{text:' second',replace:false});
+    assert.equal(await page.locator('#field').inputValue(), 'first second');
+    await run(page,'fill','#field',{text:'reset'});
+    assert.equal(await page.locator('#field').inputValue(), 'reset');
     await page.close();
 });
 
