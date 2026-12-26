@@ -72,3 +72,15 @@ test('refuse unsupported frames and invalid settings before attaching',async()=>
     assert.deepEqual(f.events,[]);
     assert.ok(f.replies.every(r=>r.error));
 });
+
+test('a failed move cancels the gesture before detaching', async () => {
+    const f = fixture();
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = async (...args) => {
+        await send(...args);
+        if (args[2].type === 'touchMove') throw Error('interrupted');
+    };
+    await f.run();
+    assert.deepEqual(f.events.map(e => e[0]), ['attach','touchStart','touchMove','touchCancel','detach']);
+    assert.match(f.replies[0].error, /interrupted/);
+});

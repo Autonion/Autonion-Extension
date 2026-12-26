@@ -15,7 +15,7 @@
             if (target.frameId) throw new Error('Pick a main-page Swipe target. Embedded frames are not supported.');
             const state = {stopped: false};
             gestures.set(id, state);
-            let debuggee, attached = false, held = false, x, y;
+            let debuggee, attached = false, held = false, completed = false, x, y;
             const check = () => {
                 if (state.stopped) throw new Error('Swipe stopped.');
             };
@@ -71,11 +71,12 @@
                     previous = t;
                 }
                 check();
+                completed = true;
                 return {id, status:'dispatched'};
             } finally {
                 try {
                     if (held && mode === 'drag') await mouse('mouseReleased', {button:'left', buttons:0, clickCount:1});
-                    if (held && mode === 'touch') await touch(state.stopped ? 'touchCancel' : 'touchEnd');
+                    if (held && mode === 'touch') await touch(completed && !state.stopped ? 'touchEnd' : 'touchCancel');
                 } finally {
                     if (attached) await chrome.debugger.detach(debuggee).catch(() => {});
                     chrome.tabs.onUpdated.removeListener(onNavigate);
@@ -277,12 +278,13 @@
                 } else {
                     let candidates = [...element.children].filter(el => isVisible(el) && !el.matches('script,style,button,svg,h1,h2,h3,h4,h5,h6,header,footer'));
                     // Unwrap one or more layout wrappers around a repeated list.
-                    while (candidates.length === 1 && candidates[0].children.length > 1) {
+                    const record = 'li,[role=listitem],article,[role=row]';
+                    while (candidates.length === 1 && !candidates[0].matches(record) && candidates[0].children.length > 1) {
                         candidates = [...candidates[0].children].filter(el => isVisible(el) && !el.matches('script,style,button,svg,h1,h2,h3,h4,h5,h6,header,footer'));
                     }
                     const groups = new Map();
                     for (const child of candidates) {
-                        const signature = `${child.tagName}|${[...child.classList].sort().join('.')}|${[...child.children].map(c => c.tagName).join(',')}`;
+                        const signature = child.matches(record) ? 'record' : `${child.tagName}|${[...child.children].map(c => c.tagName).join(',')}`;
                         if (!groups.has(signature)) groups.set(signature, []);
                         groups.get(signature).push(child);
                     }
@@ -334,8 +336,9 @@
                 return { children: records, count: records.length, mode,
                     note: 'Snapshot of currently loaded DOM rows. Virtualized or paginated rows must be loaded before extraction.' };
             }
+            const disabled = element.matches(':disabled') || element.closest('[aria-disabled="true" i],[inert]');
             if (operation === 'fill') {
-                if (!isVisible(element) || element.disabled || element.readOnly) throw new Error('Destination field is hidden, disabled, or read-only.');
+                if (!isVisible(element) || disabled || element.readOnly) throw new Error('Destination field is hidden, disabled, or read-only.');
                 if (options.postAction && options.postAction !== 'none') throw new Error('Browser DOM Type Text does not send post-action keys. Use an explicit Click node for the next action.');
                 const previous = element.isContentEditable ? element.textContent : element.value;
                 const value = (options.replace === false ? previous ?? '' : '') + String(options.text ?? '');
@@ -353,7 +356,7 @@
                 return { status: 'verified' };
             }
             if (operation === 'click' || operation === 'double_click' || operation === 'right_click') {
-                if (!isVisible(element) || element.disabled) throw new Error('Selected element is hidden or disabled.');
+                if (!isVisible(element) || disabled) throw new Error('Selected element is hidden or disabled.');
                 element.scrollIntoView({ block: 'center', behavior: 'instant' });
                 if (operation === 'right_click') element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
                 else { element.click(); if (operation === 'double_click') { element.click(); element.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 })); } }
@@ -389,7 +392,10 @@
                 const position = () => horizontal ? scroller.scrollLeft : scroller.scrollTop;
                 const range = horizontal ? scroller.scrollWidth - scroller.clientWidth : scroller.scrollHeight - scroller.clientHeight;
                 const style = getComputedStyle(scroller);
-                const reversed = horizontal ? style.direction === 'rtl' : style.flexDirection === 'column-reverse';
+                const flex = style.display.includes('flex');
+                const reversed = horizontal
+                    ? (style.direction === 'rtl') !== (flex && style.flexDirection === 'row-reverse')
+                    : flex && style.flexDirection === 'column-reverse';
                 const minimum = reversed ? -range : 0;
                 const maximum = reversed ? 0 : range;
                 const before = position();

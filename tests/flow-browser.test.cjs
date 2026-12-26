@@ -264,3 +264,34 @@ test('bridge routes by exact tab/frame and rejects duplicate URL fallback', asyn
     assert.match(sent[1].error, /ambiguous/);
     assert.equal(injections.length, 1);
 });
+
+test('one semantic record remains a row and striping never drops records', async () => {
+    const page = await fixture('<ul id="a"><li><span>Ada</span><span>Lovelace</span></li></ul>' +
+        '<ul id="b"><li class="odd">A</li><li class="even">B</li><li class="odd">C</li></ul>');
+    const single = await run(page, 'extract', '#a');
+    assert.deepEqual(single.children.map(c => c.columns), [['Ada','Lovelace']]);
+    assert.deepEqual((await run(page, 'extract', '#b')).children.map(c => c.name), ['A','B','C']);
+    await page.close();
+});
+
+test('fieldset and ARIA disabled descendants refuse clicks and writes', async () => {
+    const page = await fixture('<fieldset disabled><button>B</button><input value="locked"></fieldset>' +
+        '<div aria-disabled="true"><a href="#">link</a></div>');
+    for (const op of ['click','double_click','right_click']) {
+        for (const target of ['button','a']) assert.match((await run(page, op, target)).error, /disabled/);
+    }
+    assert.match((await run(page,'fill','input',{text:'changed'})).error, /disabled/);
+    assert.equal(await page.inputValue('input'), 'locked');
+    await page.close();
+});
+
+test('row-reverse scroll coordinates account for text direction', async () => {
+    const page = await fixture('<style>div{display:flex;flex-direction:row-reverse;width:120px;overflow:auto}span{flex:none;width:600px}</style>' +
+        '<div id="a"><span>A</span></div><div dir="rtl" id="b"><span>B</span></div>');
+    for (const [selector,direction,sign] of [['#a','left',-1],['#b','right',1]]) {
+        const r = await run(page, 'scroll', selector, {direction, distancePx:50});
+        assert.equal(r.status, 'verified');
+        assert.ok(Math.abs(r.moved - sign * 50) < 1);
+    }
+    await page.close();
+});
